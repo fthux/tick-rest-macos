@@ -145,6 +145,23 @@ struct StatisticsTests {
         #expect(TodaySummary(records: engine.records, now: after).rest == today.rest)
     }
 
+    @Test func delayedRestCompletionKeepsUnusedTickTailOutOfNextDay() {
+        let midnight = Calendar.current.startOfDay(for: Date()).addingTimeInterval(86400)
+        var settings = Settings(); settings.shortDuration = 10
+        let engine = Engine(settings: settings)
+        engine.startNow(.short, now: midnight.addingTimeInterval(-20))
+        engine.tick(seconds: 6, now: midnight.addingTimeInterval(-2))
+        engine.tick(seconds: 5, now: midnight.addingTimeInterval(3))
+
+        let previousDay = StatisticsSummary(records: engine.records,
+            range: StatisticsDateRange(start: midnight.addingTimeInterval(-1), end: midnight.addingTimeInterval(-1)))
+        let currentDay = StatisticsSummary(records: engine.records,
+            range: StatisticsDateRange(start: midnight, end: midnight))
+        #expect(previousDay.rest == 8)
+        #expect(currentDay.rest == 2)
+        #expect(previousDay.rest + currentDay.rest == 10)
+    }
+
     @Test func midnightUsageAndAwaySumWithoutDuplication() {
         let midnight = Calendar.current.startOfDay(for: Date())
         let before = midnight.addingTimeInterval(-10)

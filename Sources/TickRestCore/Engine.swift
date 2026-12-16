@@ -187,7 +187,10 @@ public final class Engine {
         guard pause == nil, !away else { return }
         if case .resting(var r) = phase {
             let used = min(delta, max(0, r.target - r.elapsed))
-            recordDurationSplit(seconds: used, ending: now, kind: r.kind, outcome: .usage, reminderID: r.id, rest: true)
+            // The unused tail of a delayed tick happened after the break ended.
+            // Keep that time out of the rest record, especially at midnight.
+            let restEndedAt = now.addingTimeInterval(-max(0, delta - used))
+            recordDurationSplit(seconds: used, ending: restEndedAt, kind: r.kind, outcome: .usage, reminderID: r.id, rest: true)
             r.elapsed += used
             if r.elapsed >= r.target {
                 record(r, .completed, now, includeDuration: false); settleRest(r)
