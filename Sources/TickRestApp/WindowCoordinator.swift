@@ -85,9 +85,11 @@ final class WindowCoordinator {
     private var isPreview = false
     private var presentationID = UUID()
     private var shownStyle: ReminderStyle?
+    private var warningGeneration = UUID()
+    private let warningPresenter: ((BreakKind) -> Void)?
     private var gentlePresentation = GentleReminderPresentation()
-    init(model: AppController) {
-        self.model = model
+    init(model: AppController, warningPresenter: ((BreakKind) -> Void)? = nil) {
+        self.model = model; self.warningPresenter = warningPresenter
         observations.observe(NotificationCenter.default, name: NSApplication.didChangeScreenParametersNotification) { [weak self] _ in
             guard let self, (!self.panels.isEmpty || self.wallpaperPreparation != nil), !self.isPreview, let r = self.model.engine.reminder else { return }
             self.show(r, preview: false, rebuilding: true)
@@ -97,9 +99,16 @@ final class WindowCoordinator {
         for effect in effects {
             gentlePresentation.apply(effect, settings: model.settings)
             switch effect {
-            case .warning(let kind): model.notifyWarning(kind) { [weak self] in self?.showWarning(kind) }
+            case .warning(let kind):
+                warningGeneration = UUID()
+                let generation = warningGeneration
+                model.notifyWarning(kind) { [weak self] in
+                    guard let self, self.warningGeneration == generation, self.canPresentWarning(kind) else { return }
+                    if let warningPresenter = self.warningPresenter { warningPresenter(kind) }
+                    else { self.showWarning(kind) }
+                }
             case .show(let r): show(r, preview: false)
-            case .hide: hide(); model.removeNotifications()
+            case .hide: warningGeneration = UUID(); hide(); model.removeNotifications()
             case .completed: if model.settings.sound { model.playReminderSound() }
             }
         }
@@ -237,7 +246,7 @@ final class WindowCoordinator {
         return NSColor(srgbRed: color.red, green: color.green, blue: color.blue, alpha: 1)
     }
     private func showWarning(_ kind: BreakKind) {
-        guard !model.engine.suppressed, !model.engine.away, model.engine.pause == nil, let screen = currentScreen else { return }
+        guard canPresentWarning(kind), let screen = currentScreen else { return }
         warning?.close(); warningWork?.cancel()
         let panel = makePanel(frame: NSRect(x: screen.visibleFrame.maxX - 420, y: screen.visibleFrame.maxY - 130, width: 390, height: 105), overlay: false)
         panel.contentView = NSHostingView(rootView: WarningView(model: model, kind: kind))
@@ -245,7 +254,13 @@ final class WindowCoordinator {
         let task = DispatchWorkItem { [weak self] in self?.warning?.close(); self?.warning = nil }
         warningWork = task; DispatchQueue.main.asyncAfter(deadline: .now() + max(1, model.settings.prewarning), execute: task)
     }
+    private func canPresentWarning(_ kind: BreakKind) -> Bool {
+        !model.engine.suppressed && !model.engine.away && !model.engine.outsideSchedule
+            && model.engine.pause == nil && !model.engine.isResting
+            && model.engine.reminder?.kind != kind
+    }
     func hide(restoreFocus: Bool = true, preservingGentlePresentation: Bool = false) {
+        warningGeneration = UUID()
         wallpaperPreparation?.cancel(); wallpaperPreparation = nil
         warningWork?.cancel(); previewWork?.cancel(); warning?.close(); warning = nil
         previewWork = nil; presentationID = UUID()
