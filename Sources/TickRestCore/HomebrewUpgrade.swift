@@ -239,17 +239,24 @@ public final class HomebrewUpgradeEngine {
         return try BrewCaskSnapshot(data: result.output, channel: installation.channel, appURL: installation.app,
                                     appDirectory: installation.appDirectory)
     }
-    public func prepare(_ installation: HomebrewInstallation, required: UpdateRelease,
+    public func prepare(_ installation: HomebrewInstallation, required: UpdateRelease, detected: BrewCaskSnapshot? = nil,
                         stage: @MainActor (String) throws -> Void) async throws -> BrewCaskSnapshot {
         try await stage("update.stage.preparing")
-        let original = try await snapshot(installation)
+        // Reuse the ownership check from this helper's discovery pass only.
+        let original: BrewCaskSnapshot
+        if let detected { original = detected }
+        else { original = try await snapshot(installation) }
         guard UpdateVersion(original.installed.version) == UpdateVersion(installation.current.version),
               original.installed.build == nil || original.installed == installation.current else {
             throw HomebrewUpgradeFailure.notManaged
         }
-        try await stage("update.stage.refreshing")
-        _ = try await command(installation, ["update"], timeout: 600)
-        let target = try await snapshot(installation)
+        var target = original
+        if !target.release.meets(required) || target.release <= installation.current {
+            try await stage("update.stage.refreshing")
+            try await command(installation, ["update"], timeout: 600)
+            target = try await snapshot(installation)
+            guard target.installed == original.installed else { throw HomebrewUpgradeFailure.metadataChanged }
+        }
         guard target.release.meets(required), installation.current < target.release else { throw HomebrewUpgradeFailure.notReady }
         try await stage("update.stage.downloading")
         _ = try await command(installation, ["fetch", "--cask", installation.channel.package], timeout: 1800)

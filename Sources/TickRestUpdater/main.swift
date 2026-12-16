@@ -62,17 +62,17 @@ import TickRestCore
     private func run(_ job: UpdateJob) async {
         do {
             let engine = HomebrewUpgradeEngine(runner: runner)
-            var matches: [HomebrewInstallation] = []
+            var matches: [(HomebrewInstallation, BrewCaskSnapshot)] = []
             for brew in HomebrewInstallation.brewCandidates where FileManager.default.isExecutableFile(atPath: brew.path) {
                 let candidate = HomebrewInstallation(brew: brew, channel: job.installation.channel, app: job.installation.app,
                                                      architecture: job.installation.architecture, current: job.installation.current)
-                do { _ = try await engine.snapshot(candidate); matches.append(candidate) }
+                do { matches.append((candidate, try await engine.snapshot(candidate))) }
                 catch { try Task.checkCancellation() }
             }
-            guard matches.count == 1, let installation = matches.first else {
+            guard matches.count == 1, let (installation, detected) = matches.first else {
                 throw matches.isEmpty ? HomebrewUpgradeFailure.notManaged : HomebrewUpgradeFailure.ambiguous
             }
-            let prepared = try await engine.prepare(installation, required: job.required, stage: stage)
+            let prepared = try await engine.prepare(installation, required: job.required, detected: detected, stage: stage)
             try Task.checkCancellation()
             guard parent?.isTerminated == false else { throw HomebrewUpgradeFailure.parentGone }
             guard setState(UpdateJobState(.waiting)) else { throw HomebrewUpgradeFailure.permissions }

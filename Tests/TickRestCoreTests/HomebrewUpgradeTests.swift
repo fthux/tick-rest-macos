@@ -48,8 +48,11 @@ final class HomebrewUpgradeTests: XCTestCase {
         let runner = FakeBrewRunner(cask: try fixture())
         let engine = HomebrewUpgradeEngine(runner: runner)
         var phases: [String] = []
-        let prepared = try await engine.prepare(installation, required: UpdateRelease(version: "1.1.0", build: "2"), stage: { phases.append($0) })
-        XCTAssertEqual(phases, ["update.stage.preparing", "update.stage.refreshing", "update.stage.downloading"])
+        let detected = try await engine.snapshot(installation)
+        let prepared = try await engine.prepare(installation, required: UpdateRelease(version: "1.1.0", build: "2"),
+                                                detected: detected, stage: { phases.append($0) })
+        XCTAssertEqual(phases, ["update.stage.preparing", "update.stage.downloading"])
+        XCTAssertEqual(runner.commands.compactMap(\.first), ["info", "fetch", "info"])
         XCTAssertTrue(runner.commands.contains { $0.first == "fetch" })
         XCTAssertFalse(runner.commands.contains { $0.first == "upgrade" })
         try createApp(version: "1.1.0", build: "2")
@@ -63,6 +66,16 @@ final class HomebrewUpgradeTests: XCTestCase {
             XCTAssertEqual(environment["HOMEBREW_NO_AUTO_UPDATE"], "1")
             XCTAssertEqual(environment["HOMEBREW_NO_INSTALL_CLEANUP"], "1")
         }
+    }
+
+    @MainActor func testOutdatedBuildRefreshesTapBeforeDownloading() async throws {
+        let runner = FakeBrewRunner(cask: try fixture(version: "1.1.0,1"))
+        runner.onUpdate = { runner.cask["version"] = "1.1.0,2" }
+        var phases: [String] = []
+        _ = try await HomebrewUpgradeEngine(runner: runner).prepare(installation,
+            required: UpdateRelease(version: "1.1.0", build: "2"), stage: { phases.append($0) })
+        XCTAssertEqual(phases, ["update.stage.preparing", "update.stage.refreshing", "update.stage.downloading"])
+        XCTAssertEqual(runner.commands.compactMap(\.first), ["info", "update", "info", "fetch", "info"])
     }
 
     @MainActor func testStaleTapAndDownloadFailureNeverInstall() async throws {
@@ -253,6 +266,7 @@ private final class FakeBrewRunner: BrewCommandRunning {
     var commands: [[String]] = []
     var environments: [[String: String]] = []
     var failCommand: String?
+    var onUpdate: (() -> Void)?
     var onUpgrade: (() -> Void)?
     var onFetch: (() -> Void)?
     init(cask: [String: Any]) { self.cask = cask }
@@ -260,6 +274,7 @@ private final class FakeBrewRunner: BrewCommandRunning {
     func run(executable: URL, arguments: [String], environment: [String: String], timeout: TimeInterval) async throws -> BrewCommandResult {
         commands.append(arguments); environments.append(environment)
         if arguments.first == failCommand { return BrewCommandResult(status: 1) }
+        if arguments.first == "update" { onUpdate?() }
         if arguments.first == "upgrade" { onUpgrade?() }
         if arguments.first == "fetch" { onFetch?() }
         if arguments.first == "info" { return BrewCommandResult(status: 0, output: try JSONSerialization.data(withJSONObject: ["casks": [cask]])) }
