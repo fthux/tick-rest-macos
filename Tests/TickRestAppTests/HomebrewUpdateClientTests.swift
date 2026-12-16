@@ -89,6 +89,20 @@ final class HomebrewUpdateClientTests: XCTestCase {
         }
     }
 
+    func testOversizedResponsesAreStoppedAtTheConfiguredLimit() async {
+        CaskURLProtocol.respond = { _ in (200, [:], Data(repeating: 65, count: 64 * 1024 + 1)) }
+        await expectError(.invalidManifest)
+        XCTAssertEqual(CaskURLProtocol.requests.count, 1)
+
+        CaskURLProtocol.requests = []
+        CaskURLProtocol.respond = { request in
+            if request.url == AppDistributionChannel.dev.caskURL { return (503, [:], Data()) }
+            return (200, [:], Data(repeating: 65, count: 128 * 1024 + 1))
+        }
+        await expectError(.invalidManifest)
+        XCTAssertEqual(CaskURLProtocol.requests.count, 2)
+    }
+
     func testRateLimitPersistsAcrossClientsAndHonorsLongestReset() async throws {
         let reset = date.addingTimeInterval(3600)
         CaskURLProtocol.respond = { _ in (429, ["Retry-After": "120", "X-RateLimit-Reset": String(Int(reset.timeIntervalSince1970))], Data()) }

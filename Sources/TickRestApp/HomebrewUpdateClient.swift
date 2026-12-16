@@ -82,9 +82,24 @@ final class HomebrewUpdateClient {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: request) }
+        do {
+            let (bytes, receivedResponse) = try await session.bytes(for: request)
+            response = receivedResponse
+            var body = Data()
+            body.reserveCapacity(min(limit, 64 * 1024))
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                guard body.count < limit else {
+                    bytes.task.cancel()
+                    throw HomebrewUpdateError.invalidManifest
+                }
+                body.append(byte)
+            }
+            data = body
+        }
         catch is CancellationError { throw CancellationError() }
         catch let error as URLError where error.code == .cancelled { throw CancellationError() }
+        catch let error as HomebrewUpdateError { throw error }
         catch {
             if key == "raw" { throw RequestFailure.fallback }
             throw HomebrewUpdateError.network
