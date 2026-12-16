@@ -53,6 +53,7 @@ Looking for a Windows version? I’m building a native Windows app for Tick Rest
 **Homebrew (recommended):**
 
 ```bash
+brew tap fthux/tap
 brew install --cask fthux/tap/tickrest
 ```
 

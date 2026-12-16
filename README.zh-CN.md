@@ -53,6 +53,7 @@
 **Homebrew（推荐）：**
 
 ```bash
+brew tap fthux/tap
 brew install --cask fthux/tap/tickrest
 ```
 
