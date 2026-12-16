@@ -79,7 +79,8 @@ public struct UpdateJobStore {
     public func signal(_ name: String) throws { try write(true, named: name) }
     public func hasSignal(_ name: String) -> Bool { (try? read(name) as Bool) == true }
     public var state: UpdateJobState? { try? read("state.json") }
-    public func appendLog(_ text: String) {
+    public func appendLog(_ text: String) { appendLog(Data(text.utf8)) }
+    public func appendLog(_ data: Data) {
         let url = file("update.log")
         if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
@@ -88,6 +89,6 @@ public struct UpdateJobStore {
         defer { try? handle.close() }
         // Bound disk use for verbose or repeatedly failing external commands.
         guard let offset = try? handle.seekToEnd(), offset < 4 * 1024 * 1024 else { return }
-        try? handle.write(contentsOf: Data(text.utf8.prefix(64 * 1024)))
+        try? handle.write(contentsOf: data.prefix(64 * 1024))
     }
 }

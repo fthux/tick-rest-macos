@@ -5,11 +5,23 @@ import TickRestCore
     private(set) var window: NSWindow!
     let heading = NSTextField(wrappingLabelWithString: "")
     let detail = NSTextField(wrappingLabelWithString: "")
-    let progress = NSProgressIndicator()
+    let progress = UpdateProgressBar()
+    let activity = NSTextField(labelWithString: "")
+    let elapsed = NSTextField(labelWithString: "")
+    let details = NSButton()
+    private let spinner = NSProgressIndicator()
+    private let statusRow = NSStackView()
+    private var presentation = UpdateProgressPresentation(now: ProcessInfo.processInfo.systemUptime)
+    private let timestamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
     let action = NSButton()
-    private let logView = NSTextView()
+    let logView = NSTextView()
     private var logScroll: NSScrollView!
     private var logText = ""
+    private var transferLine = ""
     private var store: UpdateJobStore?
     private var job: UpdateJob?
     private var parent: NSRunningApplication?
@@ -46,12 +58,15 @@ import TickRestCore
             lockFD = open(UpdateJobStore.root.appendingPathComponent("update.lock").path, O_CREAT | O_RDWR, 0o600)
             guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw HomebrewUpgradeFailure.ambiguous }
             makeWindow()
-            runner.onOutput = { [weak self] text in
-                DispatchQueue.main.async { self?.appendLog(text) }
+            let output = UpdateCommandOutput(store: store) { [weak self] message in
+                DispatchQueue.main.async { self?.receive(message) }
             }
+            runner.onEvent = output.receive
             timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.state.phase.canCancel, self.store?.hasSignal("cancel.json") == true else { return }
+                    guard let self, !self.state.phase.terminal else { return }
+                    self.refreshTime()
+                    guard self.state.phase.canCancel, self.store?.hasSignal("cancel.json") == true else { return }
                     self.runner.cancel(); self.task?.cancel()
                 }
             }
@@ -104,6 +119,8 @@ import TickRestCore
             guard setState(UpdateJobState(.relaunching)) else { throw HomebrewUpgradeFailure.permissions }
             releaseInstanceLock()
             try await relaunch(installation.app, acknowledge: true)
+            presentation.awaitingLaunch(now: ProcessInfo.processInfo.systemUptime)
+            renderActivity()
             let launchDeadline = Date().addingTimeInterval(30)
             while store?.hasSignal("started.json") != true {
                 guard Date() < launchDeadline else { throw HomebrewUpgradeFailure.launch }
@@ -135,9 +152,11 @@ import TickRestCore
     @discardableResult func setState(_ value: UpdateJobState) -> Bool {
         completionTask?.cancel(); completionTask = nil
         state = value
+        presentation.begin(value.phase, now: ProcessInfo.processInfo.systemUptime)
+        if value.phase.terminal { record(value.message) }
         var written = true
         do { try store?.write(value, named: "state.json") }
-        catch { written = false; appendLog("State write failed: \(error.localizedDescription)\n") }
+        catch { written = false; store?.appendLog("State write failed: \(error.localizedDescription)\n") }
         if value.phase.terminal {
             timer?.invalidate(); timer = nil
             releaseInstanceLock()
@@ -151,10 +170,37 @@ import TickRestCore
     private func renderState() {
         guard window != nil else { return }
         heading.stringValue = state.message
-        detail.stringValue = L10n.text(state.phase.progressHelpKey)
-        if let fraction = state.phase.progressFraction { progress.doubleValue = fraction }
+        statusRow.isHidden = state.phase.terminal
+        if state.phase.terminal { spinner.stopAnimation(nil) }
+        else { spinner.startAnimation(nil) }
+        refreshTime()
+        renderActivity()
         action.title = L10n.text(state.phase.terminal ? "common.close" : "common.cancel")
         action.isEnabled = state.phase.canCancel || state.phase.terminal
+    }
+
+    func receive(_ message: UpdateCommandOutput.Message) {
+        guard !state.phase.terminal else { return }
+        if case .diagnostic(let line) = message { record(line); return }
+        presentation.receive(message, now: ProcessInfo.processInfo.systemUptime)
+        renderActivity()
+    }
+
+    private func renderActivity() {
+        progress.show(presentation.fraction, animated: !state.phase.terminal)
+        guard !state.phase.terminal else { return }
+        let label = presentation.activity
+        if label != activity.stringValue {
+            activity.stringValue = label
+            record(label, transfer: presentation.percent != nil)
+        }
+    }
+
+    func refreshTime(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let help = L10n.text(presentation.helpKey(at: now))
+        if detail.stringValue != help { detail.stringValue = help }
+        let time = presentation.elapsed(at: now)
+        if elapsed.stringValue != time { elapsed.stringValue = time }
     }
 
     private func releaseInstanceLock() {
@@ -164,7 +210,8 @@ import TickRestCore
     private func finish(_ error: Error) {
         let failure = error is CancellationError ? HomebrewUpgradeFailure.cancelled : (error as? HomebrewUpgradeFailure ?? .command)
         if window == nil { makeWindow() }
-        appendLog(error.localizedDescription + "\n")
+        store?.appendLog(error.localizedDescription + "\n")
+        if !(error is HomebrewUpgradeFailure) { record(error.localizedDescription) }
         setState(UpdateJobState(failure == .cancelled ? .cancelled : .failed, failure: failure))
         // Best effort only: never overwrite Homebrew's installation to simulate a rollback.
         if parent?.isTerminated == true, let job,
@@ -207,12 +254,21 @@ import TickRestCore
         detail.stringValue = L10n.text("update.progress_help"); detail.textColor = .secondaryLabelColor
         progress.style = .bar; progress.isIndeterminate = false
         progress.minValue = 0; progress.maxValue = 1
-        let details = NSButton(title: L10n.text("update.show_log"), target: self, action: #selector(toggleLog))
+        spinner.style = .spinning; spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        statusRow.orientation = .horizontal
+        statusRow.spacing = 6
+        activity.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        elapsed.font = activity.font; elapsed.textColor = .secondaryLabelColor
+        for view in [spinner, activity, NSView(), elapsed] { statusRow.addArrangedSubview(view) }
+        details.title = L10n.text("update.show_log")
+        details.target = self; details.action = #selector(toggleLog)
         details.bezelStyle = .rounded
         action.title = L10n.text("common.cancel"); action.bezelStyle = .rounded
         action.target = self; action.action = #selector(performAction)
         let buttons = NSStackView(views: [details, NSView(), action]); buttons.orientation = .horizontal
-        let content = NSStackView(views: [heading, detail, progress, buttons])
+        let content = NSStackView(views: [heading, detail, progress, statusRow, buttons])
+        content.setCustomSpacing(8, after: progress)
         content.orientation = .vertical; content.alignment = .leading; content.spacing = 18
         content.translatesAutoresizingMaskIntoConstraints = false
         logScroll = NSScrollView(); logScroll.hasVerticalScroller = true
@@ -231,6 +287,7 @@ import TickRestCore
             content.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 24),
             content.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
             heading.widthAnchor.constraint(equalTo: content.widthAnchor), detail.widthAnchor.constraint(equalTo: content.widthAnchor),
+            statusRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             progress.widthAnchor.constraint(equalTo: content.widthAnchor), buttons.widthAnchor.constraint(equalTo: content.widthAnchor),
             logScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
             logScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
@@ -246,16 +303,31 @@ import TickRestCore
         if window != nil { showWindow() }
         return false
     }
-    private func appendLog(_ text: String) {
-        store?.appendLog(text)
-        logText = String((logText + text).suffix(32 * 1024))
-        logView.string = logText; logView.scrollToEndOfDocument(nil)
+    private func record(_ text: String, transfer: Bool = false) {
+        let line = timestamp.string(from: Date()) + "  " + text + "\n"
+        if transfer {
+            transferLine = line
+        } else {
+            logText = String((logText + transferLine + line).suffix(32 * 1024))
+            transferLine = ""
+        }
+        renderLog()
     }
+
+    private func renderLog() {
+        guard logScroll?.isHidden == false else { return }
+        logView.string = logText + transferLine
+        logView.scrollToEndOfDocument(nil)
+    }
+
     @objc private func toggleLog() {
         logScroll.isHidden.toggle()
+        details.title = L10n.text(logScroll.isHidden ? "update.show_log" : "update.hide_log")
+        renderLog()
         let height: CGFloat = logScroll.isHidden ? 250 : 490
-        let frame = window.frame
-        window.setFrame(NSRect(x: frame.minX, y: frame.maxY - height - 28, width: frame.width, height: height + 28), display: true, animate: true)
+        var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 600, height: height))
+        frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+        window.setFrame(frame, display: true, animate: true)
     }
     @objc private func performAction() {
         if state.phase.terminal { terminate() }

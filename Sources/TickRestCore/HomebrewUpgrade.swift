@@ -71,7 +71,13 @@ public protocol BrewCommandRunning: AnyObject {
 public final class BrewProcessRunner: BrewCommandRunning, @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    public var onOutput: ((String) -> Void)?
+    public enum Event {
+        case started(String)
+        case output(Data, isStderr: Bool)
+        case finished(duration: TimeInterval, status: Int32?)
+    }
+    /// Delivered in order on the command's worker queue.
+    public var onEvent: ((Event) -> Void)?
     public init() {}
     public func cancel() { lock.lock(); cancelled = true; lock.unlock() }
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
@@ -89,6 +95,11 @@ public final class BrewProcessRunner: BrewCommandRunning, @unchecked Sendable {
 
     private func execute(_ executable: URL, _ arguments: [String], _ environment: [String: String], _ timeout: TimeInterval) throws -> BrewCommandResult {
         guard !isCancelled else { throw HomebrewUpgradeFailure.cancelled }
+        let started = ProcessInfo.processInfo.systemUptime
+        let name = executable.lastPathComponent == "brew" ? arguments.first ?? "brew" : executable.lastPathComponent
+        onEvent?(.started(name))
+        var exitStatus: Int32?
+        defer { onEvent?(.finished(duration: ProcessInfo.processInfo.systemUptime - started, status: exitStatus)) }
         let stdout = Pipe(), stderr = Pipe()
         let readers = [stdout.fileHandleForReading, stderr.fileHandleForReading]
         let writers = [stdout.fileHandleForWriting, stderr.fileHandleForWriting]
@@ -117,7 +128,6 @@ public final class BrewProcessRunner: BrewCommandRunning, @unchecked Sendable {
         guard result == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(result)) }
         for handle in writers { try? handle.close() }
         for handle in readers { _ = fcntl(handle.fileDescriptor, F_SETFL, O_NONBLOCK) }
-        let started = ProcessInfo.processInfo.systemUptime
         var stoppedAt: TimeInterval?, failure: HomebrewUpgradeFailure?
         var status: Int32 = 0, exited = false, closed = [false, false], output = Data()
         var buffer = [UInt8](repeating: 0, count: 16384)
@@ -144,7 +154,7 @@ public final class BrewProcessRunner: BrewCommandRunning, @unchecked Sendable {
                     }
                     let chunk = Data(buffer.prefix(count))
                     if index == 0 { output.append(chunk.prefix(max(0, 1024 * 1024 - output.count))) }
-                    onOutput?(String(decoding: chunk, as: UTF8.self))
+                    onEvent?(.output(chunk, isStderr: index == 1))
                 }
             }
             if !exited {
@@ -155,7 +165,9 @@ public final class BrewProcessRunner: BrewCommandRunning, @unchecked Sendable {
         }
         if let failure { throw failure }
         let signal = status & 0x7f
-        return BrewCommandResult(status: signal == 0 ? (status >> 8) & 0xff : 128 + signal, output: output)
+        let code = signal == 0 ? (status >> 8) & 0xff : 128 + signal
+        exitStatus = code
+        return BrewCommandResult(status: code, output: output)
     }
 }
 
