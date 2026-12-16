@@ -61,4 +61,23 @@ struct PersistenceValidationTests {
             #expect(loaded.records.first?.day == record.day)
         }
     }
+
+    @Test func oversizedStateFileIsPreservedBeforeReturningDefaults() throws {
+        try withStore { store, directory in
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: store.url.path, contents: Data("{".utf8))
+            let file = try FileHandle(forWritingTo: store.url)
+            try file.truncate(atOffset: 32 * 1024 * 1024 + 1)
+            try file.close()
+
+            let loaded = store.load()
+
+            #expect(loaded.version == SavedData().version)
+            #expect(store.loadErrorKey == "error.load")
+            let backup = try #require(FileManager.default.contentsOfDirectory(at: directory,
+                includingPropertiesForKeys: [.fileSizeKey])
+                .first { $0.lastPathComponent.hasPrefix("state-damaged-") })
+            #expect(try backup.resourceValues(forKeys: [.fileSizeKey]).fileSize == 32 * 1024 * 1024 + 1)
+        }
+    }
 }

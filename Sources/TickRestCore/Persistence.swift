@@ -10,6 +10,7 @@ public struct SavedData: Codable {
 
 public final class DataStore {
     public static let recordRetention: TimeInterval = 90 * 86400
+    private static let maximumStateFileSize: UInt64 = 32 * 1024 * 1024
     public let url: URL
     public private(set) var loadErrorKey: String?
     public var loadError: String? { loadErrorKey.map { L10n.text($0) } }
@@ -20,7 +21,14 @@ public final class DataStore {
     public func load() -> SavedData {
         guard FileManager.default.fileExists(atPath: url.path) else { return SavedData() }
         do {
-            var result = try JSONDecoder().decode(SavedData.self, from: Data(contentsOf: url))
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let fileSize = (attributes[.size] as? NSNumber)?.uint64Value,
+                  fileSize <= Self.maximumStateFileSize else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            let data = try Data(contentsOf: url)
+            guard data.count <= Self.maximumStateFileSize else { throw CocoaError(.fileReadCorruptFile) }
+            var result = try JSONDecoder().decode(SavedData.self, from: data)
             guard (1...3).contains(result.version) else { throw CocoaError(.fileReadCorruptFile) }
             if result.version < 3 {
                 result.records = result.records.map(Self.migrateCalendarDay)
